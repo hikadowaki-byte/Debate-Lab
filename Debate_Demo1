@@ -1,0 +1,214 @@
+"""
+debate_demo.py
+
+シンプルな「Bot vs Bot ディベート」デモスクリプト。
+要件:
+- Set environment variable OPENAI_API_KEY
+- Python 3.8+
+- pip install requests
+
+使い方:
+$ export OPENAI_API_KEY="sk-...."
+$ python debate_demo.py
+"""
+
+import os
+import time
+import requests
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+if not OPENAI_API_KEY:
+    raise RuntimeError("環境変数 OPENAI_API_KEY を設定してください。")
+
+API_URL = "https://api.openai.com/v1/chat/completions"
+# 好きなモデルを指定してください（例: gpt-4o-mini, gpt-4）
+MODEL = "gpt-4o-mini"
+
+# ====== 設定 ======
+TURNS_PER_SIDE = 2  # 肯定・否定それぞれの発言回数（往復 = TURNS_PER_SIDE）
+DEBATE_MODE = "cross_examination"  # "standard" or "cross_examination"
+SLEEP_BETWEEN_CALLS = 0.6  # API呼び出し間の待ち時間（レート制限対策）
+
+# ====== プロンプトテンプレート ======
+AFFIRMATIVE_SYSTEM = (
+    "あなたは教育目的のディベートで『肯定側（Affirmative）』を務めます。"
+    "議題を支持する論拠を整理して、論理的に主張してください。"
+    "相手（否定側）の反論を踏まえて簡潔に反論してください。"
+)
+
+NEGATIVE_SYSTEM = (
+    "あなたは教育目的のディベートで『否定側（Negative）』を務めます。"
+    "議題に反対する立場から論拠を整理して、論理的に主張してください。"
+    "相手（肯定側）の主張に対して批判的に考察して反論してください。"
+)
+
+MODERATOR_SYSTEM = (
+    "あなたは中立的なモデレーター（Moderator）です。"
+    "議論の要点を分かりやすく整理して、肯定側と否定側の主張と論拠、"
+    "残った論点（未解決の争点）を短くまとめてください。"
+)
+
+# ====== 補助関数（OpenAI Chat API呼び出し） ======
+def call_chat_api(messages, temperature=0.6, max_tokens=600):
+    headers = {
+        "Authorization": f"Bearer {OPENAI_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": MODEL,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    r = requests.post(API_URL, json=payload, headers=headers, timeout=60)
+    r.raise_for_status()
+    res = r.json()
+    # ChatCompletions のレスポンスからアシスタントの最初の返答を取り出す
+    return res["choices"][0]["message"]["content"].strip()
+
+# ====== ディベート制御ロジック ======
+def run_standard_debate(topic):
+    # 最初の主張（肯定側）
+    messages_aff = [{"role": "system", "content": AFFIRMATIVE_SYSTEM},
+                    {"role": "user", "content": f"議題: {topic}\nまず最初にあなたの主張を簡潔に述べてください。"}]
+    aff_reply = call_chat_api(messages_aff)
+    print("\n=== Affirmative (初手) ===")
+    print(aff_reply)
+
+    prev_aff = aff_reply
+    prev_neg = ""
+
+    for turn in range(TURNS_PER_SIDE):
+        # 否定側の反論（相手の前回発言を参照）
+        messages_neg = [
+            {"role": "system", "content": NEGATIVE_SYSTEM},
+            {"role": "user", "content": f"議題: {topic}\n肯定側の直近の主張:\n{prev_aff}\nこれに反論してください。"}
+        ]
+        neg_reply = call_chat_api(messages_neg)
+        print(f"\n=== Negative (反論 {turn+1}) ===")
+        print(neg_reply)
+
+        prev_neg = neg_reply
+        time.sleep(SLEEP_BETWEEN_CALLS)
+
+        # 肯定側の反論
+        messages_aff = [
+            {"role": "system", "content": AFFIRMATIVE_SYSTEM},
+            {"role": "user", "content": f"議題: {topic}\n否定側の反論:\n{prev_neg}\nこれに対して反論（反駁）してください。"}
+        ]
+        aff_reply = call_chat_api(messages_aff)
+        print(f"\n=== Affirmative (反駁 {turn+1}) ===")
+        print(aff_reply)
+
+        prev_aff = aff_reply
+        time.sleep(SLEEP_BETWEEN_CALLS)
+
+    # 最後にモデレーター要約
+    messages_mod = [
+        {"role": "system", "content": MODERATOR_SYSTEM},
+        {"role": "user", "content": f"議題: {topic}\n肯定側の最終主張:\n{prev_aff}\n否定側の最終主張:\n{prev_neg}\nこれらを整理して要点をまとめてください。"}
+    ]
+    mod_reply = call_chat_api(messages_mod, temperature=0.0, max_tokens=400)
+    print("\n=== Moderator (まとめ) ===")
+    print(mod_reply)
+
+
+def run_cross_examination_debate(topic):
+    # cross-examination モード：主張 -> 質問（反対尋問） -> 回答 のサイクル
+    # 肯定が先に主張
+    messages_aff = [
+        {"role": "system", "content": AFFIRMATIVE_SYSTEM},
+        {"role": "user", "content": f"議題: {topic}\n最初に肯定側として簡潔な主張を述べてください（要点3つ程度）。"}
+    ]
+    aff_reply = call_chat_api(messages_aff)
+    print("\n=== Affirmative: Opening ===")
+    print(aff_reply)
+    prev_aff = aff_reply
+    prev_neg = ""
+
+    for turn in range(TURNS_PER_SIDE):
+        # 否定側が反対尋問（質問を1つ投げる）
+        messages_neg_q = [
+            {"role": "system", "content": NEGATIVE_SYSTEM},
+            {"role": "user", "content": f"議題: {topic}\n肯定側の主張:\n{prev_aff}\nこの主張の弱点を突く質問（1つ）を短く作ってください。"}
+        ]
+        neg_question = call_chat_api(messages_neg_q, temperature=0.3, max_tokens=150)
+        print(f"\n=== Negative: Cross-examination question ({turn+1}) ===")
+        print(neg_question)
+        time.sleep(SLEEP_BETWEEN_CALLS)
+
+        # 肯定側が回答
+        messages_aff_ans = [
+            {"role": "system", "content": AFFIRMATIVE_SYSTEM},
+            {"role": "user", "content": f"議題: {topic}\n否定側の質問:\n{neg_question}\nこれに回答してください。"}
+        ]
+        aff_answer = call_chat_api(messages_aff_ans)
+        print(f"\n=== Affirmative: Answer ({turn+1}) ===")
+        print(aff_answer)
+        time.sleep(SLEEP_BETWEEN_CALLS)
+
+        prev_neg = neg_question
+        prev_aff = aff_answer
+
+        # ここで否定側が主張を出すフェーズ（否定の主張 -> 肯定の質問 -> 否定の回答）を繰り返す
+        messages_neg_open = [
+            {"role": "system", "content": NEGATIVE_SYSTEM},
+            {"role": "user", "content": f"議題: {topic}\n今度は否定側として簡潔に主張を述べてください（要点3つ程度）。"}
+        ]
+        neg_open = call_chat_api(messages_neg_open)
+        print(f"\n=== Negative: Opening ({turn+1}) ===")
+        print(neg_open)
+        time.sleep(SLEEP_BETWEEN_CALLS)
+
+        # 肯定側が否定主張に質問
+        messages_aff_q = [
+            {"role": "system", "content": AFFIRMATIVE_SYSTEM},
+            {"role": "user", "content": f"議題: {topic}\n否定側の主張:\n{neg_open}\nこの主張に対する質問（1つ）を作ってください。"}
+        ]
+        aff_question = call_chat_api(messages_aff_q, temperature=0.3, max_tokens=150)
+        print(f"\n=== Affirmative: Cross-examination question ({turn+1}) ===")
+        print(aff_question)
+        time.sleep(SLEEP_BETWEEN_CALLS)
+
+        # 否定側が回答
+        messages_neg_ans = [
+            {"role": "system", "content": NEGATIVE_SYSTEM},
+            {"role": "user", "content": f"議題: {topic}\n肯定側の質問:\n{aff_question}\nこれに回答してください。"}
+        ]
+        neg_answer = call_chat_api(messages_neg_ans)
+        print(f"\n=== Negative: Answer ({turn+1}) ===")
+        print(neg_answer)
+        time.sleep(SLEEP_BETWEEN_CALLS)
+
+        # Prepare for next round
+        prev_aff = aff_answer
+        prev_neg = neg_answer
+
+    # 最後にモデレーター要約
+    messages_mod = [
+        {"role": "system", "content": MODERATOR_SYSTEM},
+        {"role": "user", "content": f"議題: {topic}\n肯定側最近の主張:\n{prev_aff}\n否定側最近の主張:\n{prev_neg}\nこの討論の要点と未解決ポイントを中立にまとめてください。"}
+    ]
+    mod_reply = call_chat_api(messages_mod, temperature=0.0, max_tokens=400)
+    print("\n=== Moderator (まとめ) ===")
+    print(mod_reply)
+
+
+# ====== メイン ======
+def main():
+    print("=== Bot vs Bot Debate Demo ===")
+    topic = input("議題を入力してください（例: 生成AIは教育に良いか）: ").strip()
+    if not topic:
+        print("議題が入力されていません。終了します。")
+        return
+
+    mode = input("モードを選択してください（1: standard, 2: cross_examination）[default 2]: ").strip() or "2"
+    selected_mode = "cross_examination" if mode == "2" else "standard"
+    print(f"選択モード: {selected_mode}")
+    if selected_mode == "standard":
+        run_standard_debate(topic)
+    else:
+        run_cross_examination_debate(topic)
+
+if __name__ == "__main__":
+    main()
